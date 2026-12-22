@@ -18,7 +18,13 @@ const root = repoRoot();
 if (!root) process.exit(0);
 
 try {
-  execSync('git config core.hooksPath .githooks', { cwd: root, stdio: 'ignore' });
+  // Never take core.hooksPath from another owner (an identity guard that chains
+  // .githooks sits there); replacing it would silently switch that guard off.
+  let current = '';
+  try {
+    current = execSync('git config --get core.hooksPath', { cwd: root, encoding: 'utf8' }).trim();
+  } catch { /* unset */ }
+  if (!current) execSync('git config core.hooksPath .githooks', { cwd: root, stdio: 'ignore' });
   const hook = join(root, '.githooks', 'pre-push');
   if (existsSync(hook)) {
     try { chmodSync(hook, 0o755); } catch { /* Windows filesystems carry no exec bit */ }
