@@ -1,0 +1,9 @@
+{
+  "skills": [
+    "~/.pi/agent/library/.agents/skills/clarify",
+    "~/.pi/agent/library/.agents/skills/data-viz",
+    "~/.pi/agent/library/.agents/skills/prototype",
+    "~/.pi/agent/library/.agents/skills/usability",
+    "~/.pi/agent/library/.agents/skills/ui-ux-pro-max"
+  ]
+}
