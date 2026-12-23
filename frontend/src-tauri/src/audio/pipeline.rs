@@ -187,6 +187,16 @@ impl ProfessionalAudioMixer {
     }
 }
 
+/// One 100 ms microphone-level frame (4800 samples @ 48 kHz mono), fed to the
+/// mic-quiet detection use case. Sent from the mic-only capture path (pre-mix),
+/// never from the mixed pipeline output.
+#[derive(Debug, Clone)]
+pub struct MicLevelFrame {
+    pub rms: f32,
+    pub frame_idx: u64,
+    pub device_name: String,
+}
+
 /// Simplified audio capture without broadcast channels
 #[derive(Clone)]
 pub struct AudioCapture {
@@ -198,6 +208,14 @@ pub struct AudioCapture {
     device_type: DeviceType,
     #[allow(dead_code)]
     recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    // Mic-quiet detection: sender to the MicQuietDetectionUseCase task.
+    // Arc<Mutex<Option<..>>> so the RecordingManager can set it after this
+    // capture is cloned into the CPAL stream callback closure.
+    mic_level_sender: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<MicLevelFrame>>>>,
+    // Mic-quiet detection: 100 ms sample accumulator (48 kHz mono, post-resample,
+    // pre-mix). 4800 samples = one frame.
+    mic_level_accumulator: Arc<std::sync::Mutex<Vec<f32>>>,
+    mic_level_frame_idx: Arc<std::sync::atomic::AtomicU64>,
     needs_resampling: bool,  // Flag if resampling is required
     // CRITICAL FIX: Persistent resampler to preserve energy across chunks
     resampler: Arc<std::sync::Mutex<Option<SincFixedIn<f32>>>>,
@@ -220,6 +238,7 @@ impl AudioCapture {
         channels: u16,
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
         // Read once at recording start; mid-recording changes do NOT take effect until the next recording.
         gate_floor_dbfs: i32,
     ) -> Self {
@@ -382,7 +401,65 @@ impl AudioCapture {
             noise_suppressor: Arc::new(std::sync::Mutex::new(noise_suppressor)),
             high_pass_filter: Arc::new(std::sync::Mutex::new(high_pass_filter)),
             normalizer: Arc::new(std::sync::Mutex::new(normalizer)),
+            // Mic-quiet detection fields (shared via Arc so clones see the same)
+            mic_level_sender: Arc::new(std::sync::Mutex::new(mic_level_sender)),
+            mic_level_accumulator: Arc::new(std::sync::Mutex::new(Vec::new())),
+            mic_level_frame_idx: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Using global recording time for sync
+        }
+    }
+
+    /// Set the mic-level frame sender (called by RecordingManager after streams start).
+    /// Only meaningful for the microphone capture; the sender is shared across
+    /// clones so the CPAL callback closure sees the update.
+    pub fn set_mic_level_sender(&self, sender: mpsc::UnboundedSender<MicLevelFrame>) {
+        if let Ok(mut guard) = self.mic_level_sender.lock() {
+            *guard = Some(sender);
+        }
+    }
+
+    /// Mic-quiet detection: accumulate post-resample 48 kHz mono samples and,
+    /// every 4800 samples (100 ms), compute RMS and send a MicLevelFrame to the
+    /// use case. Mic-only path (pre-mix) — system audio never reaches here.
+    fn feed_mic_level_monitor(&self, mono_data: &[f32]) {
+        use std::sync::atomic::Ordering;
+
+        // 100 ms @ 48 kHz mono = 4800 samples per frame
+        const SAMPLES_PER_FRAME: usize = 4800;
+
+        let sender = {
+            match self.mic_level_sender.lock() {
+                Ok(guard) => match &*guard {
+                    Some(s) => s.clone(),
+                    None => return,
+                },
+                Err(_) => return,
+            }
+        };
+
+        let mut acc = match self.mic_level_accumulator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        acc.extend_from_slice(mono_data);
+
+        while acc.len() >= SAMPLES_PER_FRAME {
+            let rms = (acc[..SAMPLES_PER_FRAME]
+                .iter()
+                .map(|&x| x * x)
+                .sum::<f32>()
+                / SAMPLES_PER_FRAME as f32)
+                .sqrt();
+            let frame_idx = self
+                .mic_level_frame_idx
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = sender.send(MicLevelFrame {
+                rms,
+                frame_idx,
+                device_name: self.device.name.clone(),
+            });
+            // Drop the consumed samples, keep the remainder for the next frame.
+            acc.drain(0..SAMPLES_PER_FRAME);
         }
     }
 
@@ -510,6 +587,11 @@ impl AudioCapture {
                     buffer_size
                 );
             }
+        }
+
+        // Mic-quiet detection: feed RMS frame to the use case (mic-only path, pre-mix).
+        if matches!(self.device_type, DeviceType::Microphone) {
+            self.feed_mic_level_monitor(&mono_data);
         }
 
         // AUDIO ENHANCEMENT PIPELINE (Microphone Only)

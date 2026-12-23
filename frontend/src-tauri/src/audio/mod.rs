@@ -40,6 +40,7 @@ pub mod transcription;
 
 // Shared utilities for import and retranscription
 // (doc-hidden pub so the live enhance+speakers harness can drive the exact
+pub mod notifications;
 // production save helpers without a Tauri AppHandle)
 #[doc(hidden)]
 pub mod common;
