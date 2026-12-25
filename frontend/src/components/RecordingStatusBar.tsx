@@ -2,7 +2,7 @@
 
 import { motion } from 'framer-motion';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 
 interface MicLevelEventPayload {
@@ -25,7 +25,9 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
 
   // Mic-quiet chip: visible while the mic is in the quiet state.
   const [isMicQuiet, setIsMicQuiet] = useState(false);
-  const [micQuietDismissed, setMicQuietDismissed] = useState(false);
+  // Session-scoped dismissal: once dismissed, further mic-level-low events
+  // must not re-show the chip until the next recording.
+  const micQuietDismissedRef = useRef(false);
 
   // Sync with backend duration when it changes (handles refresh/navigation)
   useEffect(() => {
@@ -62,7 +64,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
   useEffect(() => {
     if (!isRecording) {
       setIsMicQuiet(false);
-      setMicQuietDismissed(false);
+      micQuietDismissedRef.current = false;
       return;
     }
     let unlistenLow: (() => void) | undefined;
@@ -71,7 +73,9 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
     listen<MicLevelEventPayload>('mic-level-low', (event) => {
       // Only show the chip if it wasn't dismissed for this session (task 3.3:
       // chip dismiss suppresses further chips for the session).
-      setIsMicQuiet(!micQuietDismissed);
+      if (!micQuietDismissedRef.current) {
+        setIsMicQuiet(true);
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenLow = fn;
@@ -139,7 +143,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
         Gain: {gainDb !== null ? `${gainDb >= 0 ? '+' : ''}${gainDb.toFixed(1)} dB` : '—'}
       </span>
       )}
-      {isMicQuiet && !micQuietDismissed && (
+      {isMicQuiet && !micQuietDismissedRef.current && (
         <motion.div
           initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
@@ -153,18 +157,17 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
             // Dismiss: stopPropagation so the click does not trigger other
             // affordances (device picker, etc.).
             e.stopPropagation();
-            setMicQuietDismissed(true);
+            micQuietDismissedRef.current = true;
             setIsMicQuiet(false);
           }}
           onKeyDown={(e) => {
             if (e.key === 'Escape' || e.key === 'Enter') {
               e.stopPropagation();
-              setMicQuietDismissed(true);
+              micQuietDismissedRef.current = true;
               setIsMicQuiet(false);
             }
           }}
           tabIndex={0}
-          onClickCapture={(e) => e.stopPropagation()}
           data-testid-dismiss="mic-quiet-dismiss"
         >
           <svg className="w-3 h-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
@@ -177,7 +180,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
             data-testid="mic-quiet-dismiss-btn"
             onClick={(e) => {
               e.stopPropagation();
-              setMicQuietDismissed(true);
+              micQuietDismissedRef.current = true;
               setIsMicQuiet(false);
             }}
           >
