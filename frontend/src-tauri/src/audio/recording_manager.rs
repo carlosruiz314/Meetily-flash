@@ -140,24 +140,24 @@ impl RecordingManager {
             let (tx, mut rx) = mpsc::unbounded_channel::<MicLevelFrame>();
             self.mic_level_sender = Some(tx.clone());
             self.mic_quiet_task = Some(tokio::spawn(async move {
-                use crate::use_cases::mic_quiet_detection::{
-                    MicQuietDetectionUseCase, MicQuietEventEmitter,
+                use crate::use_cases::mic_turn_quiet::{
+                    MicTurnQuietUseCase, MicTurnQuietEventEmitter,
                 };
 
                 struct TauriEmitter;
-                impl MicQuietEventEmitter for TauriEmitter {
-                    fn emit_mic_level_low(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
-                        NotificationManager::emit_mic_level_low(device_name, rms_level, threshold_db, timestamp);
+                impl MicTurnQuietEventEmitter for TauriEmitter {
+                    fn emit_mic_turn_quiet(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
+                        NotificationManager::emit_mic_turn_quiet(device_name, rms_level, threshold_db, timestamp);
                     }
-                    fn emit_mic_level_recovered(&self, device_name: &str) {
-                        NotificationManager::emit_mic_level_recovered(device_name);
+                    fn emit_mic_turn_recovered(&self, device_name: &str) {
+                        NotificationManager::emit_mic_turn_recovered(device_name);
                     }
                     fn show_os_notification(&self, device_name: &str) {
-                        NotificationManager::show_mic_quiet_toast(device_name);
+                        NotificationManager::show_mic_turn_quiet_toast(device_name);
                     }
                 }
 
-                let mut use_case = MicQuietDetectionUseCase::new(TauriEmitter);
+                let mut use_case = MicTurnQuietUseCase::new(TauriEmitter);
                 while let Some(frame) = rx.recv().await {
                     use_case.process_frame(frame.rms, frame.frame_idx, &frame.device_name);
                 }

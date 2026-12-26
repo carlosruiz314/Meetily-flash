@@ -312,8 +312,8 @@ impl<R: Runtime> NotificationManager<R> {
             NotificationType::MeetingReminder(_) => settings.notification_preferences.show_meeting_reminders,
             NotificationType::SystemError(_) => settings.notification_preferences.show_system_errors,
             NotificationType::Test => true, // Always show test notifications
-            NotificationType::MicQuiet => settings.notification_preferences.show_quiet_mic_notification,
-            NotificationType::MicQuietRecovered => !settings.notification_preferences.show_quiet_mic_notification,
+            NotificationType::MicTurnQuiet => settings.notification_preferences.show_quiet_mic_notification,
+            NotificationType::MicTurnRecovered => !settings.notification_preferences.show_quiet_mic_notification,
         }
     }
 

@@ -27,8 +27,8 @@ pub enum NotificationType {
     MeetingReminder(u64), // Duration in minutes
     SystemError(String),
     Test, // For testing notifications
-    MicQuiet,
-    MicQuietRecovered,
+    MicTurnQuiet,
+    MicTurnRecovered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
