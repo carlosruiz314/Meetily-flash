@@ -22,6 +22,9 @@ pub struct NotificationSettings {
     /// Enable notification sounds
     pub notification_sound: bool,
 
+    /// Show quiet microphone notifications (opt-out, default true)
+    pub show_quiet_mic_notification: bool,
+
     /// System notification permission has been granted
     pub system_permission_granted: bool,
 
@@ -39,6 +42,9 @@ pub struct NotificationSettings {
 pub struct NotificationPreferences {
     /// Show recording started notifications
     pub show_recording_started: bool,
+
+    /// Show quiet microphone notifications (opt-out, default true)
+    pub show_quiet_mic_notification: bool,
 
     /// Show recording stopped notifications
     pub show_recording_stopped: bool,
@@ -70,6 +76,7 @@ impl Default for NotificationSettings {
             meeting_reminders: true,
             respect_do_not_disturb: true,
             notification_sound: true,
+            show_quiet_mic_notification: true,
             system_permission_granted: false,
             consent_given: false,
             manual_dnd_mode: false,
@@ -88,6 +95,7 @@ impl Default for NotificationPreferences {
             show_transcription_complete: true,
             show_meeting_reminders: true,
             show_system_errors: true,
+            show_quiet_mic_notification: true, // opt-out; spec default is true
             meeting_reminder_minutes: vec![15, 5], // 15 minutes and 5 minutes before
         }
     }
@@ -269,6 +277,7 @@ pub fn merge_with_defaults(partial: NotificationSettings) -> NotificationSetting
         meeting_reminders: partial.meeting_reminders,
         respect_do_not_disturb: partial.respect_do_not_disturb,
         notification_sound: partial.notification_sound,
+        show_quiet_mic_notification: partial.show_quiet_mic_notification,
         system_permission_granted: partial.system_permission_granted,
         consent_given: partial.consent_given,
         manual_dnd_mode: partial.manual_dnd_mode,

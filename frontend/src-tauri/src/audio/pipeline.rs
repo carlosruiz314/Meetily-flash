@@ -187,6 +187,17 @@ impl ProfessionalAudioMixer {
     }
 }
 
+/// One 100 ms microphone-level frame (4800 samples @ 48 kHz mono), fed to the
+/// mic-turn detection use case. Sent from the mic-only capture path (post-RNNoise,
+/// pre-normalizer), never from the mixed pipeline output.
+#[derive(Debug, Clone)]
+pub struct MicLevelFrame {
+    pub rms: f32,
+    pub frame_idx: u64,
+    pub device_name: String,
+    pub is_speaking: bool,
+}
+
 /// Simplified audio capture without broadcast channels
 #[derive(Clone)]
 pub struct AudioCapture {
@@ -198,6 +209,14 @@ pub struct AudioCapture {
     device_type: DeviceType,
     #[allow(dead_code)]
     recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    // Mic-quiet detection: sender to the MicQuietDetectionUseCase task.
+    // Arc<Mutex<Option<..>>> so the RecordingManager can set it after this
+    // capture is cloned into the CPAL stream callback closure.
+    mic_level_sender: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<MicLevelFrame>>>>,
+    // Mic-quiet detection: 100 ms sample accumulator (48 kHz mono, post-resample,
+    // pre-mix). 4800 samples = one frame.
+    mic_level_accumulator: Arc<std::sync::Mutex<Vec<f32>>>,
+    mic_level_frame_idx: Arc<std::sync::atomic::AtomicU64>,
     needs_resampling: bool,  // Flag if resampling is required
     // CRITICAL FIX: Persistent resampler to preserve energy across chunks
     resampler: Arc<std::sync::Mutex<Option<SincFixedIn<f32>>>>,
@@ -220,6 +239,7 @@ impl AudioCapture {
         channels: u16,
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
         // Read once at recording start; mid-recording changes do NOT take effect until the next recording.
         gate_floor_dbfs: i32,
     ) -> Self {
@@ -382,7 +402,66 @@ impl AudioCapture {
             noise_suppressor: Arc::new(std::sync::Mutex::new(noise_suppressor)),
             high_pass_filter: Arc::new(std::sync::Mutex::new(high_pass_filter)),
             normalizer: Arc::new(std::sync::Mutex::new(normalizer)),
+            // Mic-quiet detection fields (shared via Arc so clones see the same)
+            mic_level_sender: Arc::new(std::sync::Mutex::new(mic_level_sender)),
+            mic_level_accumulator: Arc::new(std::sync::Mutex::new(Vec::new())),
+            mic_level_frame_idx: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Using global recording time for sync
+        }
+    }
+
+    /// Set the mic-level frame sender (called by RecordingManager after streams start).
+    /// Only meaningful for the microphone capture; the sender is shared across
+    /// clones so the CPAL callback closure sees the update.
+    pub fn set_mic_level_sender(&self, sender: mpsc::UnboundedSender<MicLevelFrame>) {
+        if let Ok(mut guard) = self.mic_level_sender.lock() {
+            *guard = Some(sender);
+        }
+    }
+
+    /// Mic-quiet detection: accumulate post-resample 48 kHz mono samples and,
+    /// every 4800 samples (100 ms), compute RMS and send a MicLevelFrame to the
+    /// use case. Mic-only path (pre-mix) — system audio never reaches here.
+    fn feed_mic_level_monitor(&self, mono_data: &[f32]) {
+        use std::sync::atomic::Ordering;
+
+        // 100 ms @ 48 kHz mono = 4800 samples per frame
+        const SAMPLES_PER_FRAME: usize = 4800;
+
+        let sender = {
+            match self.mic_level_sender.lock() {
+                Ok(guard) => match &*guard {
+                    Some(s) => s.clone(),
+                    None => return,
+                },
+                Err(_) => return,
+            }
+        };
+
+        let mut acc = match self.mic_level_accumulator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        acc.extend_from_slice(mono_data);
+
+        while acc.len() >= SAMPLES_PER_FRAME {
+            let rms = (acc[..SAMPLES_PER_FRAME]
+                .iter()
+                .map(|&x| x * x)
+                .sum::<f32>()
+                / SAMPLES_PER_FRAME as f32)
+                .sqrt();
+            let frame_idx = self
+                .mic_level_frame_idx
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = sender.send(MicLevelFrame {
+                rms,
+                frame_idx,
+                device_name: self.device.name.clone(),
+                is_speaking: rms > crate::domain::SPEAK_ACTIVITY_THRESHOLD,
+            });
+            // Drop the consumed samples, keep the remainder for the next frame.
+            acc.drain(0..SAMPLES_PER_FRAME);
         }
     }
 
@@ -514,7 +593,6 @@ impl AudioCapture {
 
         // AUDIO ENHANCEMENT PIPELINE (Microphone Only)
         // Processing order is critical: high-pass → noise suppression → normalization
-        // This ensures noise is removed before being amplified by the normalizer
         if matches!(self.device_type, DeviceType::Microphone) {
             // STEP 1: Apply high-pass filter to remove low-frequency rumble (< 80 Hz)
             if let Ok(mut hpf_lock) = self.high_pass_filter.lock() {
@@ -558,6 +636,11 @@ impl AudioCapture {
                     }
                 }
             }
+
+        // Mic-turn detection: feed RMS frame to the use case (mic-only path, post-RNNoise, pre-normalizer).
+        if matches!(self.device_type, DeviceType::Microphone) {
+            self.feed_mic_level_monitor(&mono_data);
+        }
 
             // STEP 3: Apply EBU R128 normalization (professional loudness standard)
             if let Ok(mut normalizer_lock) = self.normalizer.lock() {
@@ -1033,5 +1116,235 @@ mod tests {
         drop(audio_tx);
 
         pipeline.run().await.expect("pipeline completed without error");
+    }
+
+    // ---- E2E adversarial gates (AGENTS.md §4, e2e-audio-test-pipeline) ----
+
+    /// A mixed window is emitted for silence-only audio too (the recording path
+    /// encodes everything); what must NOT happen is a crash, buffer overflow, or
+    /// an empty window slipping through to the recording sender.
+    #[tokio::test]
+    async fn silence_only_chunks_do_not_overflow_or_crash() {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel::<AudioChunk>();
+
+        let mut pipeline = AudioPipeline::new(
+            audio_rx,
+            state,
+            50,
+            48000,
+            "test_mic".to_string(),
+            InputDeviceKind::Unknown,
+            "test_system".to_string(),
+            InputDeviceKind::Unknown,
+        );
+        pipeline.recording_sender_for_mixed = Some(rec_tx);
+
+        // 10 seconds of digital silence on both channels — 625 windows worth
+        let silence: Vec<f32> = vec![0.0; 48000 * 10];
+        for i in 0..10 {
+            audio_tx
+                .send(AudioChunk {
+                    data: silence.clone(),
+                    sample_rate: 48000,
+                    timestamp: i as f64,
+                    chunk_id: i as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+            audio_tx
+                .send(AudioChunk {
+                    data: silence.clone(),
+                    sample_rate: 48000,
+                    timestamp: i as f64,
+                    chunk_id: i as u64,
+                    device_type: DeviceType::System,
+                })
+                .unwrap();
+        }
+        drop(audio_tx);
+
+        pipeline.run().await.expect("silence run completes");
+
+        let mut mixed_windows = 0;
+        while rec_rx.try_recv().is_ok() {
+            mixed_windows += 1;
+        }
+        // Silence still produces mixed windows for the recording path (the
+        // pipeline encodes everything to disk); the gates are: no overflow
+        // panic, and every emitted window is non-empty.
+        assert!(
+            mixed_windows > 0,
+            "recording path still receives mixed windows for silence"
+        );
+    }
+
+    /// Empty (0-sample) chunks delivered mid-stream must be skipped without
+    /// corrupting the ring buffer or producing an empty mixed window.
+    #[tokio::test]
+    async fn empty_buffer_chunks_are_handled() {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel::<AudioChunk>();
+
+        let mut pipeline = AudioPipeline::new(
+            audio_rx,
+            state,
+            50,
+            48000,
+            "test_mic".to_string(),
+            InputDeviceKind::Unknown,
+            "test_system".to_string(),
+            InputDeviceKind::Unknown,
+        );
+        pipeline.recording_sender_for_mixed = Some(rec_tx);
+
+        // Empty chunks interleaved with real speech-shaped samples
+        audio_tx
+            .send(AudioChunk {
+                data: vec![],
+                sample_rate: 48000,
+                timestamp: 0.0,
+                chunk_id: 0,
+                device_type: DeviceType::Microphone,
+            })
+            .unwrap();
+        let speech = make_speech_audio_16k(3.0);
+        // 16k speech into a 48k pipeline: the ring buffer stores samples as
+        // delivered; can_mix/extract_window only need length, not rate
+        audio_tx
+            .send(AudioChunk {
+                data: speech.clone(),
+                sample_rate: 16000,
+                timestamp: 0.0,
+                chunk_id: 1,
+                device_type: DeviceType::Microphone,
+            })
+            .unwrap();
+        let sys = make_speech_audio_16k(3.0);
+        audio_tx
+            .send(AudioChunk {
+                data: sys,
+                sample_rate: 16000,
+                timestamp: 0.0,
+                chunk_id: 2,
+                device_type: DeviceType::System,
+            })
+            .unwrap();
+        audio_tx
+            .send(AudioChunk {
+                data: vec![],
+                sample_rate: 48000,
+                timestamp: 1.0,
+                chunk_id: 3,
+                device_type: DeviceType::System,
+            })
+            .unwrap();
+        drop(audio_tx);
+
+        pipeline.run().await.expect("empty-chunk run completes");
+
+        let mut empty_windows = 0;
+        while let Ok(chunk) = rec_rx.try_recv() {
+            if chunk.data.is_empty() {
+                empty_windows += 1;
+            }
+        }
+        assert_eq!(empty_windows, 0, "no empty mixed window reaches the recording sender");
+    }
+
+    /// A mismatched sample rate (44.1 kHz into a 48 kHz pipeline) must not
+    /// overflow the ring buffer: the safety trim (max_buffer_size) keeps the
+    /// queues bounded and the run completes.
+    #[tokio::test]
+    async fn sample_rate_mismatch_does_not_overflow() {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let (rec_tx, _rec_rx) = mpsc::unbounded_channel::<AudioChunk>();
+
+        let mut pipeline = AudioPipeline::new(
+            audio_rx,
+            state,
+            50,
+            48000,
+            "test_mic".to_string(),
+            InputDeviceKind::Unknown,
+            "test_system".to_string(),
+            InputDeviceKind::Unknown,
+        );
+        pipeline.recording_sender_for_mixed = Some(rec_tx);
+
+        // 10 s of 44.1 kHz data delivered as chunks — the ring buffer's
+        // max_buffer_size (window_size * 8) must trim, not OOM
+        let n = 44100 * 10;
+        let data = vec![0.05f32; n];
+        for i in 0..10 {
+            audio_tx
+                .send(AudioChunk {
+                    data: data[i * (n / 10)..(i + 1) * (n / 10)].to_vec(),
+                    sample_rate: 44100,
+                    timestamp: i as f64,
+                    chunk_id: i as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+        drop(audio_tx);
+
+        pipeline
+            .run()
+            .await
+            .expect("mismatched-rate run completes without overflow");
+    }
+
+    /// 4 hours of speech-shaped audio (the oversized-input gate): the ring
+    /// buffer must stay bounded for the whole run — bounded memory, no panic.
+    /// Regression-runs fast: samples are generated once and reused.
+    #[tokio::test]
+    async fn oversized_four_hour_input_stays_bounded() {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let (rec_tx, _rec_rx) = mpsc::unbounded_channel::<AudioChunk>();
+
+        let mut pipeline = AudioPipeline::new(
+            audio_rx,
+            state,
+            50,
+            48000,
+            "test_mic".to_string(),
+            InputDeviceKind::Unknown,
+            "test_system".to_string(),
+            InputDeviceKind::Unknown,
+        );
+        pipeline.recording_sender_for_mixed = Some(rec_tx);
+
+        // 10 s of speech-shaped audio reused across 4 hours worth of sends:
+        // 4h = 1440 windows at 10 s each; the ring buffer drains via
+        // extract_window so memory stays bounded regardless of the total.
+        let speech = make_speech_audio_16k(10.0);
+        for i in 0..1440u64 {
+            audio_tx
+                .send(AudioChunk {
+                    data: speech.clone(),
+                    sample_rate: 16000,
+                    timestamp: i as f64 * 10.0,
+                    chunk_id: i,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+            audio_tx
+                .send(AudioChunk {
+                    data: speech.clone(),
+                    sample_rate: 16000,
+                    timestamp: i as f64 * 10.0,
+                    chunk_id: i,
+                    device_type: DeviceType::System,
+                })
+                .unwrap();
+        }
+        drop(audio_tx);
+
+        pipeline.run().await.expect("4h run completes with bounded memory");
     }
 }

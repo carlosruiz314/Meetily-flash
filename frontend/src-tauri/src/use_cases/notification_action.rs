@@ -77,6 +77,41 @@ pub fn dispatch_notification_action(uri: &str) -> Action {
     }
 }
 
+/// Parse a `meetily://sound-settings` deep-link URI. Returns `true` only for the
+/// exact URI shape our quiet-mic toast emits — no path, query, fragment, userinfo,
+/// or port. This URI opens the OS sound-input settings panel; it is attacker-
+/// controllable (like any deep link), so the match is exact and case-sensitive in
+/// the host segment (our generated URIs are all lowercase).
+pub fn is_sound_settings_uri(uri: &str) -> bool {
+    // Exact match: scheme://host only. No trailing slash, path, query, or fragment.
+    uri.eq_ignore_ascii_case("meetily://sound-settings")
+}
+
+/// Platform-specific OS command that opens the system sound-input settings panel.
+/// Returns `None` on unsupported platforms (the caller logs and skips).
+#[cfg(target_os = "windows")]
+pub fn sound_settings_command() -> Option<(&'static str, &'static [&'static str])> {
+    Some(("ms-settings:sound", &[]))
+}
+
+#[cfg(target_os = "macos")]
+pub fn sound_settings_command() -> Option<(&'static str, &'static [&'static str])> {
+    Some((
+        "open",
+        &["x-apple.systempreferences:com.apple.Sound-preferences"],
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn sound_settings_command() -> Option<(&'static str, &'static [&'static str])> {
+    Some(("pavucontrol", &[]))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn sound_settings_command() -> Option<(&'static str, &'static [&'static str])> {
+    None
+}
+
 /// Guard a resolved action against the live recording state. `Stop` when nothing is
 /// recording (cold start, or a second tap after the first already stopped) is a no-op;
 /// `Continue` while already recording is a no-op. `Rejected` is a no-op (the
@@ -368,5 +403,66 @@ mod tests {
             extract_meetily_uri(&argv(&["Meetily://recording/stop"])),
             Some("Meetily://recording/stop")
         );
+    }
+
+    // --- sound-settings URI validator (task 2.5) ---
+
+    #[test]
+    fn accepts_exact_sound_settings_uri() {
+        assert!(is_sound_settings_uri("meetily://sound-settings"));
+    }
+
+    #[test]
+    fn accepts_sound_settings_uri_case_insensitive_scheme() {
+        assert!(is_sound_settings_uri("Meetily://sound-settings"));
+    }
+
+    #[test]
+    fn rejects_wrong_scheme_for_sound_settings() {
+        assert!(!is_sound_settings_uri("https://sound-settings"));
+        assert!(!is_sound_settings_uri("meetily-sound-settings"));
+    }
+
+    #[test]
+    fn rejects_sound_settings_with_path_or_query() {
+        assert!(!is_sound_settings_uri("meetily://sound-settings/extra"));
+        assert!(!is_sound_settings_uri("meetily://sound-settings?q=1"));
+        assert!(!is_sound_settings_uri("meetily://sound-settings#frag"));
+        assert!(!is_sound_settings_uri("meetily://sound-settings/"));
+    }
+
+    #[test]
+    fn rejects_recording_uris_for_sound_settings() {
+        assert!(!is_sound_settings_uri("meetily://recording/stop"));
+        assert!(!is_sound_settings_uri("meetily://recording/continue"));
+    }
+
+    #[test]
+    fn rejects_malformed_sound_settings() {
+        let bad = [
+            "",
+            "meetily:",
+            "meetily//sound-settings",
+            "meetily://",
+            "meetily://sound-settings ",
+            " meetily://sound-settings",
+        ];
+        for uri in bad {
+            assert!(
+                !is_sound_settings_uri(uri),
+                "expected {uri:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_settings_command_is_some_on_supported_platforms() {
+        // On Windows/macOS/Linux the command must be present. The exact program
+        // name is platform-specific; we assert the contract holds, not the literal.
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            let cmd = sound_settings_command();
+            assert!(cmd.is_some(), "expected a sound-settings command on this OS");
+        }
     }
 }

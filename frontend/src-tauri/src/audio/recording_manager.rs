@@ -11,7 +11,8 @@ use super::devices::get_safe_recording_devices_macos;
 #[cfg(not(target_os = "macos"))]
 use super::devices::{default_input_device, default_output_device};
 use super::recording_state::{RecordingState, DeviceType as RecordingDeviceType};
-use super::pipeline::AudioPipelineManager;
+use super::pipeline::{AudioPipelineManager, MicLevelFrame};
+use super::notifications::NotificationManager;
 use super::stream::AudioStreamManager;
 use super::recording_saver::RecordingSaver;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
@@ -32,6 +33,8 @@ pub struct RecordingManager {
     /// Noise gate floor in dBFS stored at recording start; used on stream reconnect.
     gate_floor_dbfs: i32,
     meeting_id: String,
+    mic_quiet_task: Option<tokio::task::JoinHandle<()>>,
+    mic_level_sender: Option<tokio::sync::mpsc::UnboundedSender<MicLevelFrame>>,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -54,6 +57,8 @@ impl RecordingManager {
             gate_floor_dbfs: -30,
             device_event_receiver: Some(device_event_receiver),
             meeting_id: format!("meeting-{}", uuid::Uuid::new_v4()),
+            mic_quiet_task: None,
+            mic_level_sender: None,
         }
     }
 
@@ -129,7 +134,41 @@ impl RecordingManager {
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None, gate_floor_dbfs).await?;
+                // Mic-quiet detection: create the channel + use case task BEFORE streams
+        // start, so the sender is available when AudioCapture is constructed.
+        let mic_level_sender = if microphone_device.is_some() {
+            let (tx, mut rx) = mpsc::unbounded_channel::<MicLevelFrame>();
+            self.mic_level_sender = Some(tx.clone());
+            self.mic_quiet_task = Some(tokio::spawn(async move {
+                use crate::use_cases::mic_turn_quiet::{
+                    MicTurnQuietUseCase, MicTurnQuietEventEmitter,
+                };
+
+                struct TauriEmitter;
+                impl MicTurnQuietEventEmitter for TauriEmitter {
+                    fn emit_mic_turn_quiet(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
+                        NotificationManager::emit_mic_turn_quiet(device_name, rms_level, threshold_db, timestamp);
+                    }
+                    fn emit_mic_turn_recovered(&self, device_name: &str) {
+                        NotificationManager::emit_mic_turn_recovered(device_name);
+                    }
+                    fn show_os_notification(&self, device_name: &str) {
+                        NotificationManager::show_mic_turn_quiet_toast(device_name);
+                    }
+                }
+
+                let mut use_case = MicTurnQuietUseCase::new(TauriEmitter);
+                while let Some(frame) = rx.recv().await {
+                    use_case.process_frame(frame.rms, frame.frame_idx, &frame.device_name);
+                }
+            }));
+            Some(tx)
+        } else {
+            None
+        };
+
+        // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
+        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None, gate_floor_dbfs, mic_level_sender).await?;
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {
@@ -519,7 +558,7 @@ impl RecordingManager {
                     self.stream_manager.stop_streams()?;
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None, self.gate_floor_dbfs).await?;
+                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None, self.gate_floor_dbfs, self.mic_level_sender.clone()).await?;
                     self.state.set_microphone_device(device_arc);
 
                     info!("✅ Microphone reconnected successfully");
@@ -533,7 +572,7 @@ impl RecordingManager {
                     self.stream_manager.stop_streams()?;
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-                    self.stream_manager.start_streams(microphone_device, Some(device_arc.clone()), None, self.gate_floor_dbfs).await?;
+                    self.stream_manager.start_streams(microphone_device, Some(device_arc.clone()), None, self.gate_floor_dbfs, self.mic_level_sender.clone()).await?;
                     self.state.set_system_device(device_arc);
 
                     info!("✅ System audio reconnected successfully");

@@ -1,4 +1,5 @@
 pub mod meeting_detection;
+pub mod mic_turn_quiet;
 pub mod notification_action;
 pub mod recording_gc;
 pub mod scheduler_settings;

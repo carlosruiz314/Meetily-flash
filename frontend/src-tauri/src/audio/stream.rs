@@ -6,7 +6,7 @@ use log::{error, info, warn};
 use tokio::sync::mpsc;
 
 use super::devices::{AudioDevice, get_device_and_config};
-use super::pipeline::AudioCapture;
+use super::pipeline::{AudioCapture, MicLevelFrame};
 use super::recording_state::{RecordingState, DeviceType};
 use super::capture::{AudioCaptureBackend, get_current_backend};
 
@@ -45,10 +45,11 @@ impl AudioStream {
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         gate_floor_dbfs: i32,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
     ) -> Result<Self> {
         // Get current backend from global config
         let backend_type = get_current_backend();
-        Self::create_with_backend(device, state, device_type, recording_sender, backend_type, gate_floor_dbfs).await
+        Self::create_with_backend(device, state, device_type, recording_sender, backend_type, gate_floor_dbfs, mic_level_sender).await
     }
 
     /// Create a new audio stream with explicit backend selection
@@ -59,6 +60,7 @@ impl AudioStream {
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         backend_type: AudioCaptureBackend,
         gate_floor_dbfs: i32,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
     ) -> Result<Self> {
         info!("🎵 Stream: Creating audio stream for device: {} with backend: {:?}, device_type: {:?}",
               device.name, backend_type, device_type);
@@ -86,7 +88,7 @@ impl AudioStream {
         #[cfg(target_os = "macos")]
         if use_core_audio {
             info!("🎵 Stream: Using Core Audio backend (cidre) for system audio");
-            return Self::create_core_audio_stream(device, state, device_type, recording_sender, gate_floor_dbfs).await;
+            return Self::create_core_audio_stream(device, state, device_type, recording_sender, gate_floor_dbfs, mic_level_sender).await;
         }
 
         // Default path: use CPAL
@@ -101,7 +103,7 @@ impl AudioStream {
         let backend_name = "CPAL";
 
         info!("🎵 Stream: Using CPAL backend ({}) for device: {}", backend_name, device.name);
-        Self::create_cpal_stream(device, state, device_type, recording_sender, gate_floor_dbfs).await
+        Self::create_cpal_stream(device, state, device_type, recording_sender, gate_floor_dbfs, mic_level_sender).await
     }
 
     /// Create a CPAL-based stream (ScreenCaptureKit on macOS)
@@ -111,6 +113,7 @@ impl AudioStream {
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         gate_floor_dbfs: i32,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
     ) -> Result<Self> {
         info!("Creating CPAL stream for device: {}", device.name);
 
@@ -130,6 +133,7 @@ impl AudioStream {
             config.channels(),
             device_type,
             recording_sender,
+            mic_level_sender,
             gate_floor_dbfs,
         );
 
@@ -184,6 +188,7 @@ impl AudioStream {
             1, // Core Audio tap is MONO (not stereo!)
             device_type,
             recording_sender,
+            mic_level_sender,
             gate_floor_dbfs,
         );
 
@@ -386,6 +391,7 @@ impl AudioStreamManager {
         system_device: Option<Arc<AudioDevice>>,
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         gate_floor_dbfs: i32,
+        mic_level_sender: Option<mpsc::UnboundedSender<MicLevelFrame>>,
     ) -> Result<()> {
         use super::capture::get_current_backend;
         let backend = get_current_backend();
@@ -394,7 +400,7 @@ impl AudioStreamManager {
         // Start microphone stream
         if let Some(mic_device) = microphone_device {
             info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
-            match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone(), gate_floor_dbfs).await {
+            match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone(), gate_floor_dbfs, mic_level_sender.clone()).await {
                 Ok(stream) => {
                     self.state.set_microphone_device(mic_device);
                     self.microphone_stream = Some(stream);
@@ -412,7 +418,7 @@ impl AudioStreamManager {
         // Start system audio stream
         if let Some(sys_device) = system_device {
             info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
-            match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone(), gate_floor_dbfs).await {
+            match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone(), gate_floor_dbfs, mic_level_sender.clone()).await {
                 Ok(stream) => {
                     self.state.set_system_device(sys_device);
                     self.system_stream = Some(stream);

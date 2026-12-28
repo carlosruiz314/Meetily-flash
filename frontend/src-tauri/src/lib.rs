@@ -37,6 +37,7 @@ pub mod audio;
 pub mod config;
 pub mod console_utils;
 pub mod database;
+pub mod domain;
 pub mod detection;
 pub mod notifications;
 pub mod ollama;
