@@ -48,15 +48,6 @@ pub struct MicTurnQuietUseCase<E: MicTurnQuietEventEmitter> {
     /// The previous TurnQuietState, to detect transitions
     last_state: TurnQuietState,
 
-    /// Consent given by user
-    consent_given: bool,
-
-    /// System permission granted
-    system_permission_granted: bool,
-
-    /// Per-event preference `show_quiet_mic_notification` (default true)
-    show_quiet_mic_notification: bool,
-
     /// Once-per-meeting suppression flag
     notified_once: bool,
 }
@@ -68,9 +59,6 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
             emitter,
             tracker: TurnLevelTracker::new(),
             last_state: TurnQuietState::Uninitialized,
-            consent_given: true,
-            system_permission_granted: true,
-            show_quiet_mic_notification: true,
             notified_once: false,
         }
     }
@@ -97,20 +85,15 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
             // Emit in-app event (not consent-gated)
             self.emitter.emit_mic_turn_quiet(device_name, rms, QUIET_RMS_DBFS, 0);
             
-            // OS toast is gated by consent ∧ permission ∧ preference
-            if should_show_os_notification(
-                self.consent_given,
-                self.system_permission_granted,
-                self.show_quiet_mic_notification,
-            ) {
-                self.emitter.show_os_notification(device_name);
-            }
+            // OS toast: gating is delegated to the facade->manager layer, which
+            // reads real user settings (consent, permission, preference).
+            self.emitter.show_os_notification(device_name);
             
             self.notified_once = true;
         } 
-        else if new_state == TurnQuietState::Active && self.notified_once {
-            // Reset for next meeting
-            self.notified_once = false;
+        else if new_state == TurnQuietState::Active && self.last_state == TurnQuietState::Quiet {
+            // Recovery transition Quiet → Active: emit mic-turn-recovered once per meeting.
+            // The suppression flag stays set until Idle/meeting-ended fires.
             self.emitter.emit_mic_turn_recovered(device_name);
         }
         
@@ -123,11 +106,6 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
         self.tracker.reset();
         self.last_state = TurnQuietState::Uninitialized;
         self.notified_once = false;
-    }
-
-    /// Whether OS toast notifications are enabled for this use case
-    pub fn should_show_notification(&self) -> bool {
-        self.show_quiet_mic_notification
     }
 }
 
@@ -197,4 +175,44 @@ mod tests {
         assert!(QUIET_RMS_F32 < 0.1);
         assert!(QUIET_RMS_F32 > SPEAK_ACTIVITY_THRESHOLD);
     }
+}
+
+/// Exhaustive 8-permutation truth table for the OS-toast gate:
+/// OS toast requires all three flags (consent AND permission AND preference).
+/// The in-app event is NOT gated (emitter contract above).
+#[test]
+fn os_notification_gate_truth_table() {
+    for consent in [false, true] {
+        for permission in [false, true] {
+            for pref in [false, true] {
+                let expected = consent && permission && pref;
+                assert_eq!(
+                    should_show_os_notification(consent, permission, pref),
+                    expected,
+                    "consent={} permission={} pref={}",
+                    consent, permission, pref
+                );
+            }
+        }
+    }
+}
+
+/// All-False combination must suppress the OS toast even if the meeting is in a quiet state.
+#[test]
+fn os_notification_all_flags_false_suppresses() {
+    assert!(!should_show_os_notification(false, false, false));
+}
+
+/// All-True combination must allow the OS toast.
+#[test]
+fn os_notification_all_flags_true_allows() {
+    assert!(should_show_os_notification(true, true, true));
+}
+
+/// Gate is a conjunction: each individual false must suppress.
+#[test]
+fn os_notification_each_flag_false_suppresses() {
+    assert!(!should_show_os_notification(false, true, true));
+    assert!(!should_show_os_notification(true, false, true));
+    assert!(!should_show_os_notification(true, true, false));
 }

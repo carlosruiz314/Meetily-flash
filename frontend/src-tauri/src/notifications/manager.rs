@@ -313,7 +313,7 @@ impl<R: Runtime> NotificationManager<R> {
             NotificationType::SystemError(_) => settings.notification_preferences.show_system_errors,
             NotificationType::Test => true, // Always show test notifications
             NotificationType::MicTurnQuiet => settings.notification_preferences.show_quiet_mic_notification,
-            NotificationType::MicTurnRecovered => !settings.notification_preferences.show_quiet_mic_notification,
+            NotificationType::MicTurnRecovered => settings.notification_preferences.show_quiet_mic_notification,
         }
     }
 

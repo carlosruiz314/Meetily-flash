@@ -558,7 +558,7 @@ impl RecordingManager {
                     self.stream_manager.stop_streams()?;
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None, self.gate_floor_dbfs, None).await?;
+                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None, self.gate_floor_dbfs, self.mic_level_sender.clone()).await?;
                     self.state.set_microphone_device(device_arc);
 
                     info!("✅ Microphone reconnected successfully");
