@@ -59,3 +59,55 @@ impl NotificationManager {
         }
     }
 }
+
+/// Initialize the mic-turn-quiet notification facade from lib.rs.
+/// Called once after the notification manager has been initialized.
+pub fn init_notification_facade(app_handle: &tauri::AppHandle<tauri::Wry>) {
+    use crate::notifications::types::{Notification, NotificationType};
+    use tauri::Emitter;
+
+    let emit_quiet_app = app_handle.clone();
+    let emit_recovered_app = app_handle.clone();
+    let show_os_app = app_handle.clone();
+
+    let facade = NotificationFacade {
+        emit_mic_turn_quiet: Box::new(move |device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64| {
+            let payload = serde_json::json!({
+                "device_name": device_name,
+                "rms_level": rms_level,
+                "threshold_db": threshold_db,
+                "timestamp": timestamp,
+            });
+            let _ = emit_quiet_app.emit("mic-turn-quiet", payload);
+        }),
+        emit_mic_turn_recovered: Box::new(move |device_name: &str| {
+            let payload = serde_json::json!({
+                "device_name": device_name,
+            });
+            let _ = emit_recovered_app.emit("mic-turn-recovered", payload);
+        }),
+        show_os_notification: Box::new(move |device_name: &str| {
+            let app = show_os_app.clone();
+            let device_name = device_name.to_string();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Manager;
+                let notif_state = app.state::<crate::notifications::commands::NotificationManagerState<tauri::Wry>>();
+                let manager_lock = notif_state.read().await;
+                if let Some(manager) = manager_lock.as_ref() {
+                    let notification = Notification::new(
+                        "Microphone too quiet",
+                        format!("{} is below the threshold. Check your mic level.", device_name),
+                        NotificationType::MicTurnQuiet,
+                    );
+                    if let Err(e) = manager.show_notification(notification).await {
+                        log::error!("Failed to show mic-turn-quiet toast: {}", e);
+                    }
+                }
+            });
+        }),
+    };
+
+    *NOTIFICATION_MANAGER.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(facade));
+    log::info!("Mic-turn-quiet notification facade initialized");
+}
+
