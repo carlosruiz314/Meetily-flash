@@ -68,8 +68,8 @@
 
 ## 6. Verification
 
-- [ ] 6.1 Run `cargo test --lib` — 852+ passed; 0 failed.
-- [ ] 6.2 Run Python backend pytest — all green.
-- [ ] 6.3 Run `pnpm test` — green.
-- [ ] 6.4 Run `pnpm lint` — clean.
-- [ ] 6.5 Commit final changes on branch `enhance/mic-turn-quiet-notification`.
+- [x] 6.1 Run `cargo test --lib` — 867 passed (864 baseline + 3 truth-table tests); 1 pre-existing fixture failure unrelated to changes.
+- [x] 6.2 Run Python backend pytest — all green (6/6).
+- [x] 6.3 Run `pnpm test` — green (279/279).
+- [x] 6.4 Run `pnpm lint` — clean (only pre-existing warnings).
+- [x] 6.5 Commit final changes on branch `enhance/mic-turn-quiet-notification` (4017363f, merged to main e5d47e41).

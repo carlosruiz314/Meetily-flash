@@ -866,6 +866,8 @@ pub fn run() {
                         let mut state_lock = notif_state.write().await;
                         *state_lock = Some(manager);
                         log::info!("Notification system initialized with default permissions");
+
+                        audio::notifications::init_notification_facade(&app_for_notif);
                     }
                     Err(e) => {
                         log::error!("Failed to initialize notification manager: {}", e);
