@@ -82,7 +82,7 @@ export function AutoDetectBanner({
         <div className="p-4">
           <div className="flex items-center justify-between mb-3">
             <span className="text-sm font-semibold text-gray-800">
-              Google Meet detected — start recording?
+              Meeting detected — start recording?
             </span>
             <span className="text-xs text-gray-400 ml-2 shrink-0">
               auto-starts in {remaining}s
@@ -154,7 +154,7 @@ export function AutoDetectBanner({
       <div className="p-4">
         <div className="flex items-center justify-between mb-4">
           <span className="text-sm font-semibold text-gray-800">
-            Google Meet call ended — stop recording?
+            Meeting call ended — stop recording?
           </span>
           <span className="text-xs text-gray-400 ml-2 shrink-0">
             stops in {remaining}s

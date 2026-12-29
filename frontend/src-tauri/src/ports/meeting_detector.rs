@@ -62,7 +62,7 @@ pub struct DetectorObservation {
     /// hosting, producing false-positive detections. Exit latency for typical
     /// calls is unchanged: the stable-capture latch already grants the same 4 s
     /// debounce after ~20 s of continuous capture.
-    pub stable_capture: bool,
+    pub known_call_capture: bool,
 }
 
 impl Default for DetectorObservation {
@@ -74,7 +74,7 @@ impl Default for DetectorObservation {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         }
     }
 }
@@ -106,7 +106,7 @@ mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: None,
             default_title: "Weekly sync".to_string(),
-            stable_capture: false,
+            known_call_capture: false,
         };
         let cloned = obs.clone();
         assert_eq!(obs, cloned);

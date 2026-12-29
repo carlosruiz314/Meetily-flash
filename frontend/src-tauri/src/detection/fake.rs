@@ -76,7 +76,7 @@ impl FakeDetectorHandle {
                     // no real bc signal, so without an explicit override every simulated
                     // call behaves as if transient-prone (today's behaviour). A test that
                     // needs the short-debounce path sets this directly on the shared obs.
-                    stable_capture: false,
+                    known_call_capture: false,
                 };
                 Ok(())
             }
@@ -122,7 +122,7 @@ mod tests {
     fn fast_settings() -> DetectorSettings {
         DetectorSettings {
             debounce_duration: Duration::from_millis(50),
-            stable_udp_debounce_duration: Duration::from_millis(50),
+            // removed
         }
     }
 
@@ -192,7 +192,7 @@ mod tests {
             Duration::from_millis(1),
             DetectorSettings {
                 debounce_duration: Duration::from_millis(5),
-                stable_udp_debounce_duration: Duration::from_millis(5),
+                // removed
             },
             suppress,
         );
@@ -235,7 +235,7 @@ mod tests {
         let suppress = Arc::new(AtomicBool::new(false));
         let settings = DetectorSettings {
             debounce_duration: Duration::from_millis(400),           // LONG
-            stable_udp_debounce_duration: Duration::from_millis(60), // SHORT
+            // removed
         };
         let det = spawn_detector(
             fake,
@@ -249,11 +249,11 @@ mod tests {
         handle.apply("joined", Some("Long")).unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // Exit observation: transient-prone → stable_capture=false → LONG.
+        // Exit observation: transient-prone → known_call_capture=false → LONG.
         {
             let mut g = handle.0.lock().unwrap();
             g.has_browser_capture_session = false;
-            g.stable_capture = false;
+            g.known_call_capture = false;
         }
 
         // At SHORT+slack (160ms < LONG=400ms), ended must NOT have fired.
@@ -263,7 +263,7 @@ mod tests {
 
         assert_eq!(
             ended_before_long, 0,
-            "stable_capture=false must hold meeting-ended until LONG (400ms); ended={ended_before_long}"
+            "known_call_capture=false must hold meeting-ended until LONG (400ms); ended={ended_before_long}"
         );
     }
 }

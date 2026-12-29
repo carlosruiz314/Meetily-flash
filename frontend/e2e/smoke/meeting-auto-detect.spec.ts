@@ -109,7 +109,7 @@ test.describe('meeting-auto-detect smoke (detection-result wiring)', () => {
     );
 
     // The detect-prompt banner renders with the title in its editable input.
-    await expect(page.getByText('Google Meet detected — start recording?')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Meeting detected — start recording?')).toBeVisible({ timeout: 10_000 });
     // The default_title from the payload populates the banner's editable input.
     const titleInput = page.getByPlaceholder('Meeting title');
     await expect(titleInput).toBeVisible({ timeout: 5_000 });
@@ -162,7 +162,7 @@ test.describe('meeting-auto-detect smoke (detection-result wiring)', () => {
     // Clicking Start Recording runs handleBannerConfirm which clears the banner
     // but leaves isDetectorStartedRef true and the recording active.
     await page.getByRole('button', { name: 'Start Recording' }).click();
-    await expect(page.getByText('Google Meet detected — start recording?')).toBeHidden({ timeout: 5_000 });
+    await expect(page.getByText('Meeting detected — start recording?')).toBeHidden({ timeout: 5_000 });
 
     await expect
       .poll(() => listenerCount(page, 'meeting-ended'), { timeout: 15_000 })
@@ -176,7 +176,7 @@ test.describe('meeting-auto-detect smoke (detection-result wiring)', () => {
       ).__tauriMockEventBus.emit('meeting-ended', undefined);
     });
 
-    await expect(page.getByText('Google Meet call ended — stop recording?')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Meeting call ended — stop recording?')).toBeVisible({ timeout: 10_000 });
   });
 
   // fix-stop-responsiveness §9.5 — the consolidated stop call site. Both the
@@ -222,7 +222,7 @@ test.describe('meeting-auto-detect smoke (detection-result wiring)', () => {
       })
       .toBe(true);
     await page.getByRole('button', { name: 'Start Recording' }).click();
-    await expect(page.getByText('Google Meet detected — start recording?')).toBeHidden({ timeout: 5_000 });
+    await expect(page.getByText('Meeting detected — start recording?')).toBeHidden({ timeout: 5_000 });
 
     await expect
       .poll(() => listenerCount(page, 'meeting-ended'), { timeout: 15_000 })
@@ -234,7 +234,7 @@ test.describe('meeting-auto-detect smoke (detection-result wiring)', () => {
         }
       ).__tauriMockEventBus.emit('meeting-ended', undefined);
     });
-    await expect(page.getByText('Google Meet call ended — stop recording?')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Meeting call ended — stop recording?')).toBeVisible({ timeout: 10_000 });
 
     expect(await callLogIncludes(page, 'stop_recording')).toBe(false);
 

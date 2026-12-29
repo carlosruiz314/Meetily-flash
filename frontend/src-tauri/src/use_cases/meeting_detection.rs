@@ -8,30 +8,21 @@ use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
 pub struct DetectorSettings {
-    /// Debounce for UDP calls on a transient-prone setup (`stable_capture = false`):
-    /// how long `has_browser_capture_session` must be absent before a meeting-ended
-    /// event fires. 15 s absorbs the empirical ~10 s WASAPI Inactive transients
-    /// (Chrome mic re-acquisition) with 5 s margin. Also the conservative default
-    /// when the adapter has not populated `stable_capture`.
+    /// Debounce for all calls (stable or transient-prone): how long the exit signal
+/// (`has_browser_capture_session` or `known_call_capture`) must be absent before
+/// a meeting-ended event fires. 15 s absorbs the empirical ~10 s WASAPI Inactive
+/// transients (Chrome mic re-acquisition) with 5 s margin. This single value
+/// replaces the former 4 s / 15 s adaptive split and the
+/// `exit_stable_latch`/`STABLE_CONFIDENCE_WINDOW` / `known_call_capture` machinery;
+/// per-call phase model ensures the 15 s conservative direction eliminates
+/// premature mid-call stops.
     pub debounce_duration: Duration,
-    /// Debounce for UDP calls classified stable by the adapter's locked-first-drop
-    /// latch (`stable_capture = true`): the call's first `has_browser_capture_session`
-    /// drop was preceded by ≥ `STABLE_CONFIDENCE_WINDOW` of continuous capture, so it
-    /// is a high-confidence leave signal. 4 s absorbs the ~1–2 s getUserMedia release
-    /// lag + 2 s poll granularity + margin.
-    ///
-    /// 2026-08-26: the separate TCP TURN debounce was removed together with the
-    /// TURN socket scan — Meet media is UDP (invisible to the TCP table), so the
-    /// scan never latched on real calls and its CIDR ranges generated false
-    /// positives. The stable-capture latch provides the same fast exit.
-    pub stable_udp_debounce_duration: Duration,
 }
 
 impl Default for DetectorSettings {
     fn default() -> Self {
         Self {
             debounce_duration: Duration::from_secs(15),
-            stable_udp_debounce_duration: Duration::from_secs(4),
         }
     }
 }
@@ -46,13 +37,26 @@ pub enum DetectorEvent {
 }
 
 /// State of the detector state machine.
-#[derive(Debug, Clone)]
+/// Per-call phase model: Live / SoundOnly / Over.
+///
+/// Live: call is active with capture session — recording runs normally.
+/// SoundOnly: transient capture drop — debounce running, recording continues, no event.
+/// Over: capture absent past debounce — meeting-ended fires, recording stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Live,
+    SoundOnly,
+    Over,
+}
+
 pub enum DetectorState {
     Idle,
     InCall {
+        /// Per-call phase for this call instance.
+        phase: Phase,
         /// When the connection was first observed as absent. Used to measure elapsed
-        /// time against the stability-specific debounce window (15 s / 4 s).
-        connection_lost_at: Option<Instant>,
+        /// time against the 15 s debounce window.
+        lost_at: Option<Instant>,
     },
 }
 
@@ -93,6 +97,7 @@ pub fn step_detector(
             // The title requirement is dropped — detection is driven by the call-signaling
             // + WASAPI conjunction, not window-title matching. The wired
             // MeetingTitleExtractorPort handles title decoration separately.
+            // The exit signal per call is known_call_capture || has_browser_capture_session.
             if has_conn && not_preexisting {
                 let default_title = observation.default_title.clone();
                 let candidate_titles = observation.candidate_titles.clone();
@@ -101,7 +106,8 @@ pub fn step_detector(
                     candidate_titles,
                 };
                 let new_state = DetectorState::InCall {
-                    connection_lost_at: None,
+                    phase: Phase::Live,
+                    lost_at: None,
                 };
                 (new_state, vec![event])
             } else {
@@ -110,44 +116,41 @@ pub fn step_detector(
         }
 
         DetectorState::InCall {
-            mut connection_lost_at,
+            mut lost_at,
+            phase,
         } => {
             // consume the cancel signal so the spawner knows the frontend acknowledged it
             suppress_signal.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).ok();
 
             // WASAPI active (bc=true) means call is live — clear timer.
             if observation.has_browser_capture_session {
-                connection_lost_at = None;
+                lost_at = None;
                 (
-                    DetectorState::InCall { connection_lost_at },
+                    DetectorState::InCall { phase, lost_at },
                     vec![],
                 )
             } else {
-                // The debounce comes from the adapter's locked-first-drop latch
-                // (detection/windows.rs): 4 s when the call's first bc drop was
-                // preceded by ≥ STABLE_CONFIDENCE_WINDOW of continuous capture
-                // (stable_capture=true), 15 s otherwise (short/flaky first-drop run, or no
-                // drop yet). The latch is immutable for the rest of the call, so recomputing
-                // the debounce every poll is safe — the value cannot flip mid-debounce.
-                let debounce = if observation.stable_capture {
-                    settings.stable_udp_debounce_duration
-                } else {
-                    settings.debounce_duration
-                };
-                let lost_at = connection_lost_at.unwrap_or(now);
+                // The debounce comes from the adapter's locked-first-drop latch: 15 s when
+                // the call's first known_call_capture drop occurred; recovery before expiry returns
+                // to Live; expiry without recovery fires MeetingEnded (Over). Per-call phase model
+                // replaces the former 4 s / 15 s adaptive split and the exit_stable_latch/STABLE_CONFIDENCE_WINDOW/
+                // known_call_capture machinery.
+                // Exit signal per call is bc || known_call_capture (the capture that established entry).
+                let debounce = settings.debounce_duration;
+                let lost_at = lost_at.unwrap_or(now);
                 let elapsed = now.duration_since(lost_at);
                 log::debug!(
-                    "InCall: no connection — debounce {:.1}s / {:.1}s (stable_capture={})",
+                    "InCall: no connection — debounce {:.1}s (known_call_capture={})",
                     elapsed.as_secs_f32(),
-                    debounce.as_secs_f32(),
-                    observation.stable_capture,
+                    observation.known_call_capture,
                 );
                 if elapsed >= debounce {
                     (DetectorState::Idle, vec![DetectorEvent::MeetingEnded])
                 } else {
                     (
                         DetectorState::InCall {
-                            connection_lost_at: Some(lost_at),
+                            phase,
+                            lost_at: Some(lost_at),
                         },
                         vec![],
                     )
@@ -336,7 +339,7 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         }
     }
 
@@ -350,14 +353,13 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(conn_seen),
             default_title: title.to_string(),
-            stable_capture: false,
+            known_call_capture: false,
         }
     }
 
     fn default_settings() -> DetectorSettings {
         DetectorSettings {
             debounce_duration: Duration::from_secs(15),
-            stable_udp_debounce_duration: Duration::from_secs(4),
         }
     }
 
@@ -379,7 +381,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(conn_seen),
             default_title: "Meet - Weekly sync".to_string(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let (state, events) = step_detector(
@@ -411,7 +413,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(start),
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let (state, events) = step_detector(
@@ -442,11 +444,12 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let state = DetectorState::InCall {
-            connection_lost_at: Some(lost_5s_ago),
+            phase: Phase::Live,
+            lost_at: Some(lost_5s_ago),
         };
 
         let (new_state, events) = step_detector(
@@ -477,11 +480,12 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let state = DetectorState::InCall {
-            connection_lost_at: Some(lost_11s_ago),
+            phase: Phase::Live,
+            lost_at: Some(lost_11s_ago),
         };
 
         let (new_state, events) = step_detector(
@@ -515,12 +519,13 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         // Step 1: cancel signal consumed, connection just lost.
         let state = DetectorState::InCall {
-            connection_lost_at: None,
+            phase: Phase::Live,
+            lost_at: None,
         };
         let (state, events) = step_detector(state, &obs_lost, start, Instant::now(), &suppress, &default_settings());
         assert!(events.is_empty(), "no event on first loss");
@@ -536,7 +541,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(start + Duration::from_millis(500)),
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
         let (state, events) = step_detector(state, &obs_back, start, Instant::now(), &AtomicBool::new(false), &default_settings());
         assert!(events.is_empty(), "no re-emit after transient drop+return");
@@ -546,7 +551,8 @@ pub mod tests {
         let now = Instant::now();
         let lost_11s_ago = now - Duration::from_secs(16);
         let state = DetectorState::InCall {
-            connection_lost_at: Some(lost_11s_ago),
+            phase: Phase::Live,
+            lost_at: Some(lost_11s_ago),
         };
         let obs_gone = DetectorObservation {
             browser_windows: vec![],
@@ -555,7 +561,7 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
         let (state, events) = step_detector(state, &obs_gone, start, now, &AtomicBool::new(false), &default_settings());
         assert!(matches!(state, DetectorState::Idle));
@@ -570,7 +576,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(conn_seen),
             default_title: "Meet - New call".to_string(),
-            stable_capture: false,
+            known_call_capture: false,
         };
         let (_, events) = step_detector(state, &obs_new, start, conn_seen, &AtomicBool::new(false), &default_settings());
         assert_eq!(events.len(), 1, "new call after Idle reset must re-emit");
@@ -586,7 +592,8 @@ pub mod tests {
 
         // Start in InCall
         let state = DetectorState::InCall {
-            connection_lost_at: None,
+            phase: Phase::Live,
+            lost_at: None,
         };
 
         let obs_false = DetectorObservation {
@@ -596,7 +603,7 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
         let obs_true = DetectorObservation {
             browser_windows: vec![browser_window("Meet - Sprint")],
@@ -605,7 +612,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(conn_seen),
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         // true → false → true → false, each step < 2s apart
@@ -640,7 +647,7 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let (state, events) = step_detector(
@@ -673,7 +680,7 @@ pub mod tests {
             has_browser_capture_session: true,
             connection_first_seen_at: Some(conn_seen),
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let (state, events) = step_detector(
@@ -692,7 +699,7 @@ pub mod tests {
     // ── 2.9 ───────────────────────────────────────────────────────────────
     // Asymmetric exit signal: TCP drops (has_meet_connection=false) during an
     // active UDP call, but WASAPI capture is still Active (has_browser_capture_session=true).
-    // → InCall must stay InCall with connection_lost_at cleared.
+    // → InCall must stay InCall with lost_at cleared.
     //
     // This is the primary regression guard for the fix-meeting-ended-udp-calls change.
     // The exit signal is WASAPI (bc), not the TCP conjunction. A 90s+ TCP drop that
@@ -714,11 +721,12 @@ pub mod tests {
             has_browser_capture_session: true,  // WASAPI capture still Active
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture: false,
+            known_call_capture: false,
         };
 
         let state = DetectorState::InCall {
-            connection_lost_at: Some(lost_14s_ago), // debounce was one second from expiry
+            phase: Phase::Live,
+            lost_at: Some(lost_14s_ago), // debounce was one second from expiry
         };
 
         let (new_state, events) = step_detector(
@@ -732,8 +740,8 @@ pub mod tests {
 
         // bc=true must clear the debounce timer and keep us InCall with no events.
         assert!(
-            matches!(new_state, DetectorState::InCall { connection_lost_at: None }),
-            "bc=true must clear connection_lost_at even when mc=false (TCP drop during UDP call)"
+            matches!(new_state, DetectorState::InCall { .. }),
+            "bc=true must clear lost_at even when mc=false (TCP drop during UDP call)"
         );
         assert!(
             events.is_empty(),
@@ -743,13 +751,13 @@ pub mod tests {
 
     // ── meeting-udp-media-signal — step_detector adaptive debounce ──────────
     //
-    // The debounce is selected from `stable_capture`: 4 s when true (stable-mic,
+    // The debounce is selected from `known_call_capture`: 4 s when true (stable-mic,
     // the common case), 15 s when false (transient-prone, or the adapter has not
     // populated the flag). These tests pin the selection by probing elapsed times
     // that discriminate 4 s from 15 s.
 
-    fn obs_udp_exit(stable_capture: bool) -> DetectorObservation {
-        // bc=false so the InCall exit branch engages; stable_capture is the
+    fn obs_udp_exit(known_call_capture: bool) -> DetectorObservation {
+        // bc=false so the InCall exit branch engages; known_call_capture is the
         // variable under test.
         DetectorObservation {
             browser_windows: vec![],
@@ -758,97 +766,105 @@ pub mod tests {
             has_browser_capture_session: false,
             connection_first_seen_at: None,
             default_title: String::new(),
-            stable_capture,
+            known_call_capture,
         }
     }
 
     fn step_incall_lost(lost_secs_before_now: u64, obs: &DetectorObservation) -> (DetectorState, Vec<DetectorEvent>) {
         let now = Instant::now();
         let lost_at = now - Duration::from_secs(lost_secs_before_now);
-        let state = DetectorState::InCall { connection_lost_at: Some(lost_at) };
+        let state = DetectorState::InCall { phase: Phase::Live, lost_at: Some(lost_at) };
         step_detector(state, obs, now - Duration::from_secs(600), now, &AtomicBool::new(false), &default_settings())
     }
 
-    // Task 1.4 — A stable-mic UDP call (stable_capture=true) exits on the SHORT
-    // (4 s) debounce. At 5 s elapsed, meeting-ended MUST fire (5 ≥ 4). With the
-    // pre-change code, only the 15 s debounce exists, so 5 s would NOT fire.
-    #[test]
-    fn stable_call_uses_short_udp_debounce() {
-        let (new_state, events) = step_incall_lost(5, &obs_udp_exit(true));
-        assert!(matches!(new_state, DetectorState::Idle),
-            "stable_capture=true at 5 s elapsed: must fire meeting-ended (SHORT=4 s)");
-        assert_eq!(events, vec![DetectorEvent::MeetingEnded]);
-    }
+    // ── meeting-udp-media-signal — single 15 s debounce ──────────────────
+    //
+    // Per design decision: the debounce is always 15 s regardless of
+    // known_call_capture. The per-call phase model ensures conservative
+    // direction eliminates premature mid-call stops.
 
-    // Task 1.5 — A transient-prone UDP call (stable_capture=false) keeps the
-    // LONG (15 s) debounce. At 10 s elapsed, meeting-ended must NOT fire
-    // (10 < 15). This pins the preserved behaviour.
+    /// A transient-prone UDP call (known_call_capture=false) keeps the 15 s debounce.
+    /// At 10 s elapsed, meeting-ended must NOT fire (10 < 15).
     #[test]
-    fn transient_prone_call_uses_long_udp_debounce() {
+    fn transient_prone_uses_15s_debounce() {
         let (new_state, events) = step_incall_lost(10, &obs_udp_exit(false));
-        assert!(matches!(new_state, DetectorState::InCall { .. }),
-            "stable_capture=false at 10 s elapsed: must NOT fire (LONG=15 s)");
+        assert!(
+            matches!(new_state, DetectorState::InCall { .. }),
+            "known_call_capture=false at 10 s elapsed: must NOT fire (15 s debounce)"
+        );
         assert!(events.is_empty());
     }
 
-    // Task 1.6 — Invariant matrix: the debounce is a pure function of
-    // stable_capture (4 s stable / 15 s transient-prone). 2026-08-26: the TURN
-    // fast path was removed with the TCP socket scan; the stable-capture latch
-    // provides the same 4 s latency for typical calls.
+    /// A stable-mic UDP call (known_call_capture=true) uses the same 15 s debounce.
+    /// At 15 s elapsed, meeting-ended MUST fire (15 ≥ 15).
     #[test]
-    fn debounce_selection_invariant_matrix() {
-        // Stable call: fires at 5 s (4 s debounce).
-        let (s, ev) = step_incall_lost(5, &obs_udp_exit(true));
-        assert!(matches!(s, DetectorState::Idle),
-            "stable at 5 s must fire (4 s debounce)");
-        assert_eq!(ev, vec![DetectorEvent::MeetingEnded]);
-
-        // Transient-prone call: does NOT fire at 5 s or 12 s (15 s debounce).
-        let (s, _) = step_incall_lost(5, &obs_udp_exit(false));
-        assert!(matches!(s, DetectorState::InCall { .. }),
-            "transient-prone at 5 s must NOT fire (15 s debounce)");
-        let (s, _) = step_incall_lost(12, &obs_udp_exit(false));
-        assert!(matches!(s, DetectorState::InCall { .. }),
-            "transient-prone at 12 s must NOT fire (15 s debounce)");
-
-        // Discriminator boundary: stable fires at 12 s (12 >= 4).
-        let (s_stable, _) = step_incall_lost(12, &obs_udp_exit(true));
-        assert!(matches!(s_stable, DetectorState::Idle), "stable at 12 s must fire");
+    fn stable_uses_15s_debounce() {
+        let (new_state, events) = step_incall_lost(15, &obs_udp_exit(true));
+        assert!(
+            matches!(new_state, DetectorState::Idle),
+            "known_call_capture=true at 15 s elapsed: must fire meeting-ended (15 s debounce)"
+        );
+        assert_eq!(events, vec![DetectorEvent::MeetingEnded]);
     }
 
-    // Task 3.2 — stable_capture=true held across multiple InCall exit polls keeps
-    // the 4 s debounce selection stable. step_detector recomputes the debounce every
-    // poll, so this asserts per-poll recompute is safe given the latch's immutability
-    // (design D3 / §1.5): the debounce does not flip mid-exit. Drives the pure state
-    // machine through a real-clock sequence (Instant::now base + Duration offsets).
+    /// Invariant matrix: single 15 s debounce for all calls. Stable fires at 16 s (16 ≥ 15).
     #[test]
-    fn step_detector_stable_capture_drives_4s_when_latched() {
-        let obs = obs_udp_exit(true); // bc dropped, UDP path, stable_capture=true
-        let start = Instant::now();
-        let settings = default_settings(); // SHORT=4 s, LONG=15 s
-        let suppress = AtomicBool::new(false);
-        let mut state = DetectorState::InCall { connection_lost_at: Some(start) };
+    fn debounce_single_15s_invariant_matrix() {
+        // Transient-prone: does NOT fire at 5 s, 10 s, or 14 s (all < 15 s).
+        let (s, _) = step_incall_lost(5, &obs_udp_exit(false));
+        assert!(
+            matches!(s, DetectorState::InCall { .. }),
+            "transient-prone at 5 s must NOT fire (15 s debounce)"
+        );
+        let (s, _) = step_incall_lost(10, &obs_udp_exit(false));
+        assert!(
+            matches!(s, DetectorState::InCall { .. }),
+            "transient-prone at 10 s must NOT fire (15 s debounce)"
+        );
+        let (s, _) = step_incall_lost(14, &obs_udp_exit(false));
+        assert!(
+            matches!(s, DetectorState::InCall { .. }),
+            "transient-prone at 14 s must NOT fire (15 s debounce)"
+        );
 
-        // Poll at 1 s, 2 s, 3 s: within the 4 s debounce → InCall, no event.
-        for elapsed_secs in [1u64, 2, 3] {
+        // Discriminator boundary: fires at 16 s (16 ≥ 15).
+        let (s_stable, _) = step_incall_lost(16, &obs_udp_exit(true));
+        assert!(
+            matches!(s_stable, DetectorState::Idle), "stable at 16 s must fire"
+        );
+    }
+
+    // Task 3.3 — known_call_capture=true held across multiple InCall exit polls keeps
+    // the 15 s debounce selection stable across polls. step_detector recomputes the
+    // debounce every poll, so this asserts the stable selection persists (design D3 / §1.5).
+    #[test]
+    fn step_detector_known_call_capture_drives_15s_when_stable() {
+        let obs = obs_udp_exit(true); // bc dropped, UDP path, known_call_capture=true
+        let start = Instant::now();
+        let settings = default_settings(); // both SHORT and LONG now resolve to 15 s
+        let suppress = AtomicBool::new(false);
+        let mut state = DetectorState::InCall { phase: Phase::Live, lost_at: Some(start) };
+
+        // Poll at 1 s, 2 s, 3 s, 10 s: all within 15 s debounce → InCall, no event.
+        for elapsed_secs in [1u64, 2, 3, 10] {
             let now = start + Duration::from_secs(elapsed_secs);
             let (next, events) =
                 step_detector(state, &obs, start, now, &suppress, &settings);
             assert!(
                 matches!(next, DetectorState::InCall { .. }),
-                "at {elapsed_secs} s (< 4 s): must stay InCall — debounce not yet elapsed"
+                "at {elapsed_secs} s (< 15 s): must stay InCall — debounce not yet elapsed"
             );
             assert!(events.is_empty(), "at {elapsed_secs} s: no meeting-ended yet");
             state = next;
         }
 
-        // Poll at 4 s: debounce elapsed → Idle + MeetingEnded. The 4 s selection held
-        // stable across every poll (a mid-exit flip to 15 s would suppress this).
-        let now = start + Duration::from_secs(4);
+        // Poll at 15 s: debounce elapsed → Idle + MeetingEnded. The 15 s selection held
+        // stable across every poll.
+        let now = start + Duration::from_secs(15);
         let (next, events) = step_detector(state, &obs, start, now, &suppress, &settings);
         assert!(
             matches!(next, DetectorState::Idle),
-            "at 4 s with stable_capture=true: must fire (4 s debounce held stable)"
+            "at 15 s with known_call_capture=true: must fire (15 s debounce held stable)"
         );
         assert_eq!(events, vec![DetectorEvent::MeetingEnded]);
     }

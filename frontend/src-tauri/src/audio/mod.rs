@@ -20,6 +20,8 @@ pub mod recording_state;
 pub mod pipeline;
 pub mod stream;
 pub mod recording_manager;
+pub mod fixture_stream;
+pub mod fixture_manifest;
 pub mod recording_commands;
 pub mod recording_preferences;
 pub mod recording_saver;
@@ -53,6 +55,10 @@ pub mod retranscription;
 
 // Text-level hallucination audit for transcript rows (no audio)
 pub mod hallucination;
+
+// WER (Word Error Rate) computation for audio test pipeline
+// (module for per-clip WER calculation against manifest SYNTH rows)
+pub mod wer;
 
 // Import module (import external audio files as new meetings)
 pub mod import;
