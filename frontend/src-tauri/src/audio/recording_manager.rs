@@ -136,36 +136,7 @@ impl RecordingManager {
         // Pipeline handles mixing and distribution to both recording and transcription
                 // Mic-quiet detection: create the channel + use case task BEFORE streams
         // start, so the sender is available when AudioCapture is constructed.
-        let mic_level_sender = if microphone_device.is_some() {
-            let (tx, mut rx) = mpsc::unbounded_channel::<MicLevelFrame>();
-            self.mic_level_sender = Some(tx.clone());
-            self.mic_quiet_task = Some(tokio::spawn(async move {
-                use crate::use_cases::mic_quiet_detection::{
-                    MicQuietDetectionUseCase, MicQuietEventEmitter,
-                };
-
-                struct TauriEmitter;
-                impl MicQuietEventEmitter for TauriEmitter {
-                    fn emit_mic_level_low(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
-                        NotificationManager::emit_mic_level_low(device_name, rms_level, threshold_db, timestamp);
-                    }
-                    fn emit_mic_level_recovered(&self, device_name: &str) {
-                        NotificationManager::emit_mic_level_recovered(device_name);
-                    }
-                    fn show_os_notification(&self, device_name: &str) {
-                        NotificationManager::show_mic_quiet_toast(device_name);
-                    }
-                }
-
-                let mut use_case = MicQuietDetectionUseCase::new(TauriEmitter);
-                while let Some(frame) = rx.recv().await {
-                    use_case.process_frame(frame.rms, frame.frame_idx, &frame.device_name);
-                }
-            }));
-            Some(tx)
-        } else {
-            None
-        };
+        let mic_level_sender = self.start_mic_quiet_monitoring(&microphone_device);
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None, gate_floor_dbfs, mic_level_sender).await?;
@@ -481,6 +452,42 @@ impl RecordingManager {
 
     pub fn set_meeting_id(&mut self, id: String) {
         self.recording_saver.set_meeting_id(id);
+    }
+
+    /// Start mic-quiet monitoring: creates the frame channel, spawns the detection task,
+    /// and returns the sender handle plus the task handle. Returns None when no microphone is available.
+    pub fn start_mic_quiet_monitoring(&mut self, microphone_device: &Option<Arc<AudioDevice>>) -> Option<mpsc::UnboundedSender<MicLevelFrame>> {
+        if microphone_device.is_some() {
+            let (tx, mut rx) = mpsc::unbounded_channel::<MicLevelFrame>();
+            self.mic_level_sender = Some(tx.clone());
+            let task_handle = tokio::spawn(async move {
+                use crate::use_cases::mic_quiet_detection::{
+                    MicQuietDetectionUseCase, MicQuietEventEmitter,
+                };
+
+                struct TauriEmitter;
+                impl MicQuietEventEmitter for TauriEmitter {
+                    fn emit_mic_level_low(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
+                        NotificationManager::emit_mic_level_low(device_name, rms_level, threshold_db, timestamp);
+                    }
+                    fn emit_mic_level_recovered(&self, device_name: &str) {
+                        NotificationManager::emit_mic_level_recovered(device_name);
+                    }
+                    fn show_os_notification(&self, device_name: &str) {
+                        NotificationManager::show_mic_quiet_toast(device_name);
+                    }
+                }
+
+                let mut use_case = MicQuietDetectionUseCase::new(TauriEmitter);
+                while let Some(frame) = rx.recv().await {
+                    use_case.process_frame(frame.rms, frame.frame_idx, &frame.device_name);
+                }
+            });
+            self.mic_quiet_task = Some(task_handle);
+            Some(tx)
+        } else {
+            None
+        }
     }
 
     /// Get meeting name from current recording session

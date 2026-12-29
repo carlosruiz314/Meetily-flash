@@ -37,6 +37,12 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
     }
   }, [activeDuration]);
 
+  // Reset mic-quiet state on mount so cold starts don't render the amber chip.
+  useEffect(() => {
+    setIsMicQuiet(false);
+    micQuietDismissedRef.current = false;
+  }, []);
+
   // Listen for normalizer gain events while recording; clear gain when recording stops.
   // Cancellation flag guards against the race where cleanup runs before listen() resolves.
   useEffect(() => {

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -22,6 +23,12 @@ pub enum StreamBackend {
     CoreAudio {
         task: Option<tokio::task::JoinHandle<()>>,
     },
+    /// Fixture-backed stream (E2E audio test harness): a tokio task reads
+    /// fixture PCM and feeds AudioCapture at real-time pace.
+    FixtureBacked {
+        task: Option<tokio::task::JoinHandle<()>>,
+        fixture_path: PathBuf,
+    },
 }
 
 // SAFETY: While Stream doesn't implement Send, we ensure it's only accessed
@@ -38,6 +45,11 @@ pub struct AudioStream {
 unsafe impl Send for AudioStream {}
 
 impl AudioStream {
+    /// Build an AudioStream from an already-created backend (fixture-backed path).
+    pub fn from_backend(device: Arc<AudioDevice>, backend: StreamBackend) -> Self {
+        Self { device, backend }
+    }
+
     /// Create a new audio stream for the given device
     pub async fn create(
         device: Arc<AudioDevice>,
@@ -334,6 +346,16 @@ impl AudioStream {
         info!("Stopping audio stream for device: {}", self.device.name);
 
         match self.backend {
+            StreamBackend::FixtureBacked { task, .. } => {
+                // Fixture-backed streams are driven by a tokio task; abort it.
+                // No blocking sleep here: stop() runs on the caller thread and
+                // blocking would delay recording shutdown (audio/disk full paths).
+                if let Some(task_handle) = task {
+                    info!("Stopping fixture stream task for device: {}", self.device.name);
+                    task_handle.abort();
+                    info!("Fixture stream task aborted");
+                }
+            }
             StreamBackend::Cpal(stream) => {
                 // CRITICAL: Pause the stream first to stop callbacks immediately
                 // This ensures closures stop executing before we drop the stream,
@@ -418,7 +440,20 @@ impl AudioStreamManager {
         // Start system audio stream
         if let Some(sys_device) = system_device {
             info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
-            match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone(), gate_floor_dbfs, mic_level_sender.clone()).await {
+            let create_result = if super::fixture_stream::is_fixture_device(&sys_device) {
+                super::fixture_stream::maybe_create_stream_for_device(
+                    sys_device.clone(),
+                    self.state.clone(),
+                    DeviceType::System,
+                    recording_sender.clone(),
+                    gate_floor_dbfs,
+                    mic_level_sender.clone(),
+                    super::fixture_stream::fixture_path_from_device(&sys_device),
+                ).await
+            } else {
+                AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone(), gate_floor_dbfs, mic_level_sender.clone()).await
+            };
+            match create_result {
                 Ok(stream) => {
                     self.state.set_system_device(sys_device);
                     self.system_stream = Some(stream);
