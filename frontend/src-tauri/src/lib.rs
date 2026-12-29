@@ -867,8 +867,6 @@ pub fn run() {
                         *state_lock = Some(manager);
                         log::info!("Notification system initialized with default permissions");
 
-                        // Initialize the mic-turn-quiet notification facade so the
-                        // use case's events/toasts can actually reach the OS.
                         audio::notifications::init_notification_facade(&app_for_notif);
                     }
                     Err(e) => {

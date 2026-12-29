@@ -18,18 +18,6 @@ pub struct NotificationFacade {
 /// One global instance shared across the app (set from lib.rs).
 pub static NOTIFICATION_MANAGER: Mutex<Option<Arc<NotificationFacade>>> = Mutex::new(None);
 
-impl NotificationFacade {
-    pub fn emit_mic_turn_quiet(&self, device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
-        (self.emit_mic_turn_quiet)(device_name, rms_level, threshold_db, timestamp);
-    }
-    pub fn emit_mic_turn_recovered(&self, device_name: &str) {
-        (self.emit_mic_turn_recovered)(device_name);
-    }
-    pub fn show_os_notification(&self, device_name: &str) {
-        (self.show_os_notification)(device_name);
-    }
-}
-
 /// Static facade for notification emission — the use case calls these.
 pub struct NotificationManager;
 
@@ -43,20 +31,20 @@ impl NotificationManager {
             .clone()
     }
 
-    pub fn emit_mic_turn_quiet(device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
+    fn with_facade<F: FnOnce(&NotificationFacade)>(f: F) {
         if let Some(facade) = Self::facade() {
-            facade.emit_mic_turn_quiet(device_name, rms_level, threshold_db, timestamp);
+            f(&facade);
         }
+    }
+
+    pub fn emit_mic_turn_quiet(device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
+        Self::with_facade(|f| (f.emit_mic_turn_quiet)(device_name, rms_level, threshold_db, timestamp));
     }
     pub fn emit_mic_turn_recovered(device_name: &str) {
-        if let Some(facade) = Self::facade() {
-            facade.emit_mic_turn_recovered(device_name);
-        }
+        Self::with_facade(|f| (f.emit_mic_turn_recovered)(device_name));
     }
     pub fn show_mic_turn_quiet_toast(device_name: &str) {
-        if let Some(facade) = Self::facade() {
-            facade.show_os_notification(device_name);
-        }
+        Self::with_facade(|f| (f.show_os_notification)(device_name));
     }
 }
 
@@ -72,19 +60,17 @@ pub fn init_notification_facade(app_handle: &tauri::AppHandle<tauri::Wry>) {
 
     let facade = NotificationFacade {
         emit_mic_turn_quiet: Box::new(move |device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64| {
-            let payload = serde_json::json!({
+            let _ = emit_quiet_app.emit("mic-turn-quiet", serde_json::json!({
                 "device_name": device_name,
                 "rms_level": rms_level,
                 "threshold_db": threshold_db,
                 "timestamp": timestamp,
-            });
-            let _ = emit_quiet_app.emit("mic-turn-quiet", payload);
+            }));
         }),
         emit_mic_turn_recovered: Box::new(move |device_name: &str| {
-            let payload = serde_json::json!({
+            let _ = emit_recovered_app.emit("mic-turn-recovered", serde_json::json!({
                 "device_name": device_name,
-            });
-            let _ = emit_recovered_app.emit("mic-turn-recovered", payload);
+            }));
         }),
         show_os_notification: Box::new(move |device_name: &str| {
             let app = show_os_app.clone();
