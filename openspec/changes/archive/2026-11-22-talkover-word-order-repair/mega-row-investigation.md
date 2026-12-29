@@ -7,7 +7,7 @@ the caps? Token-only findings (walls, counts, dates — no content).
 ## Findings
 
 - **F-A — the mega-row is old, not a re-run artifact.** The render row
-  [1042.40,1074.42] (badge Carlos Ruiz, 84 tokens, token_timestamps NULL)
+  [1042.40,1074.42] (badge <participant>, 84 tokens, token_timestamps NULL)
   was CREATED 2026-09-14 — it is the render's stable shape, not
   something the 2026-11-18 re-run formed. The probe-record's "the
   re-render formed the mega-row" wording is corrected by this note.
