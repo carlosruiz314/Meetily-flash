@@ -110,16 +110,8 @@ impl TurnLevelTracker {
         self.speech_frames.len()
     }
 
-    /// Clear the sliding window — called when a meeting ends or recording stops.
-    pub fn reset(&mut self) {
-        self.speech_frames.clear();
-    }
 }
 
-/// Reset the tracker for a new meeting session.
-pub fn reset_tracker(tracker: &mut TurnLevelTracker) {
-    tracker.speech_frames.clear();
-}
 
 #[cfg(test)]
 mod tests {

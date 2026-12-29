@@ -32,19 +32,29 @@ impl NotificationFacade {
 
 /// Static facade for notification emission — the use case calls these.
 pub struct NotificationManager;
+
 impl NotificationManager {
+    /// Clone the Arc out so the global lock is NOT held while the emit closure
+    /// runs — a re-entrant call into this module would otherwise deadlock.
+    fn facade() -> Option<Arc<NotificationFacade>> {
+        NOTIFICATION_MANAGER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub fn emit_mic_turn_quiet(device_name: &str, rms_level: f32, threshold_db: f32, timestamp: u64) {
-        if let Some(facade) = NOTIFICATION_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(facade) = Self::facade() {
             facade.emit_mic_turn_quiet(device_name, rms_level, threshold_db, timestamp);
         }
     }
     pub fn emit_mic_turn_recovered(device_name: &str) {
-        if let Some(facade) = NOTIFICATION_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(facade) = Self::facade() {
             facade.emit_mic_turn_recovered(device_name);
         }
     }
     pub fn show_mic_turn_quiet_toast(device_name: &str) {
-        if let Some(facade) = NOTIFICATION_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(facade) = Self::facade() {
             facade.show_os_notification(device_name);
         }
     }

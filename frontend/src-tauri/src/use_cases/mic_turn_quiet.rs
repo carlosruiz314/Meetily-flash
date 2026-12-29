@@ -67,14 +67,14 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
     ///
     /// Args:
     /// - `rms`: Root Mean Square of the audio frame (0.0 to 1.0 linear scale)
-    /// - `_frame_idx`: Frame index (monotonically increasing; unused by turn tracker)
+    /// - `frame_idx`: Frame index (monotonically increasing; unused by turn tracker)
     /// - `device_name`: Name of the microphone device (passed through to events)
     ///
     /// Returns the TurnQuietState after processing this frame.
     pub fn process_frame(
         &mut self,
         rms: f32,
-        _frame_idx: u64,
+        frame_idx: u64,
         device_name: &str,
     ) -> TurnQuietState {
         // Process frame through tracker
@@ -83,7 +83,7 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
         // Emit events if needed
         if new_state == TurnQuietState::Quiet && !self.notified_once {
             // Emit in-app event (not consent-gated)
-            self.emitter.emit_mic_turn_quiet(device_name, rms, QUIET_RMS_DBFS, 0);
+            self.emitter.emit_mic_turn_quiet(device_name, rms, QUIET_RMS_DBFS, frame_idx);
             
             // OS toast: gating is delegated to the facade->manager layer, which
             // reads real user settings (consent, permission, preference).
@@ -99,81 +99,6 @@ impl<E: MicTurnQuietEventEmitter> MicTurnQuietUseCase<E> {
         
         self.last_state = new_state;
         new_state
-    }
-
-    /// Reset the tracker for a new meeting session
-    pub fn reset(&mut self) {
-        self.tracker.reset();
-        self.last_state = TurnQuietState::Uninitialized;
-        self.notified_once = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::{TurnQuietState, QUIET_RMS_F32, SPEAK_ACTIVITY_THRESHOLD, SPEECH_WINDOW_FRAMES};
-
-    #[test]
-    fn only_speech_frames_enter_window() {
-        let mut tracker = TurnLevelTracker::new();
-
-        // Feed 10 speech frames then 10 silence frames — silence frames never enter window
-        for rms in [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1] {
-            tracker.process_frame(rms, true);
-        }
-        // Not enough frames yet — state is Uninitialized
-        assert_eq!(tracker.speech_frame_count(), 10);
-
-        // Silence frames don't count toward window
-        for _ in 0..20 {
-            tracker.process_frame(0.0001, false);
-        }
-        assert_eq!(tracker.speech_frame_count(), 10);
-    }
-
-    #[test]
-    fn window_full_with_below_threshold_frames_triggers_quiet() {
-        let mut tracker = TurnLevelTracker::new();
-        let below = QUIET_RMS_F32 * 0.5;
-
-        // Fill window exactly
-        for i in 0..SPEECH_WINDOW_FRAMES {
-            let state = tracker.process_frame(below, true);
-            if i == SPEECH_WINDOW_FRAMES - 1 {
-                assert_eq!(state, TurnQuietState::Quiet);
-            }
-        }
-    }
-
-    #[test]
-    fn window_full_with_above_threshold_frames_stays_active() {
-        let mut tracker = TurnLevelTracker::new();
-        let above = QUIET_RMS_F32 * 2.0;
-
-        for _ in 0..SPEECH_WINDOW_FRAMES {
-            let state = tracker.process_frame(above, true);
-        }
-        assert_eq!(tracker.process_frame(above, true), TurnQuietState::Active);
-    }
-
-    #[test]
-    fn silence_frames_never_count() {
-        let mut tracker = TurnLevelTracker::new();
-        for _ in 0..10 {
-            tracker.process_frame(0.1, true); // speech
-        }
-        for _ in 0..20 {
-            tracker.process_frame(0.0001, false); // silence
-        }
-        assert_eq!(tracker.speech_frame_count(), 10);
-    }
-
-    #[test]
-    fn quiet_threshold_constant_sanity() {
-        assert!(QUIET_RMS_F32 > 0.0);
-        assert!(QUIET_RMS_F32 < 0.1);
-        assert!(QUIET_RMS_F32 > SPEAK_ACTIVITY_THRESHOLD);
     }
 }
 
@@ -195,24 +120,4 @@ fn os_notification_gate_truth_table() {
             }
         }
     }
-}
-
-/// All-False combination must suppress the OS toast even if the meeting is in a quiet state.
-#[test]
-fn os_notification_all_flags_false_suppresses() {
-    assert!(!should_show_os_notification(false, false, false));
-}
-
-/// All-True combination must allow the OS toast.
-#[test]
-fn os_notification_all_flags_true_allows() {
-    assert!(should_show_os_notification(true, true, true));
-}
-
-/// Gate is a conjunction: each individual false must suppress.
-#[test]
-fn os_notification_each_flag_false_suppresses() {
-    assert!(!should_show_os_notification(false, true, true));
-    assert!(!should_show_os_notification(true, false, true));
-    assert!(!should_show_os_notification(true, true, false));
 }
