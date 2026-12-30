@@ -133,35 +133,60 @@ case "$BRANCH" in
   enhance/*) CHANGE="${BRANCH#enhance/}" ;;
 esac
 
-echo "[smoke] pre-push gate — branch '$BRANCH'"
+# Buffer each gate's output so the failure summary lands last: callers piping
+# `git push 2>&1 | tail` then see the underlying error, not just an abort line.
+# Redirect to a file rather than `| tee` because POSIX sh has no pipefail and a
+# pipeline would mask a failing gate's exit status.
+run_gate_step() {
+  gs_label="$1"
+  shift
+  gs_log=$(mktemp) || exit 1
+  echo "[smoke] -> $gs_label"
+  ( cd "$FRONTEND" && "$@" ) >"$gs_log" 2>&1
+  gs_rc=$?
+  cat "$gs_log"
+  if [ "$gs_rc" -eq 0 ]; then
+    rm -f "$gs_log"
+    return 0
+  fi
 
-echo "[smoke] -> Vitest"
-( cd "$FRONTEND" && pnpm test ) || {
-  echo "[smoke] Vitest failed — push aborted. Bypass: SKIP_SMOKE=1 git push"
+  gs_browser="webkit"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) gs_browser="chromium" ;;
+  esac
+
+  {
+    echo ""
+    echo "[smoke] ===== FAILURE SUMMARY: $gs_label (exit $gs_rc) ====="
+    echo "[smoke] Matched error lines:"
+    grep -E "Executable doesn't exist|Error:|Failed to install|ERR_PNPM|FAIL |AssertionError|Command failed" "$gs_log" | head -n 15 || true
+    echo "[smoke] Last 20 log lines:"
+    tail -n 20 "$gs_log"
+    if grep -q "Executable doesn't exist" "$gs_log"; then
+      echo "[smoke] Missing Playwright browser binary — fix and re-push:"
+      echo "[smoke]   cd frontend && pnpm exec playwright install $gs_browser"
+    fi
+    echo "[smoke] Push aborted. Bypass (emergency/WIP only): SKIP_SMOKE=1 git push"
+  } >&2
+  rm -f "$gs_log"
   exit 1
 }
+
+echo "[smoke] pre-push gate — branch '$BRANCH'"
+
+run_gate_step "Vitest" pnpm test
 
 if [ -n "$CHANGE" ]; then
   SPEC="e2e/smoke/${CHANGE}.spec.ts"
   if [ -f "$FRONTEND/$SPEC" ]; then
-    echo "[smoke] -> Playwright $SPEC"
-    ( cd "$FRONTEND" && pnpm exec playwright test "$SPEC" ) || {
-      echo "[smoke] smoke spec failed — push aborted. Bypass: SKIP_SMOKE=1 git push"
-      exit 1
-    }
+    run_gate_step "Playwright $SPEC" pnpm exec playwright test "$SPEC"
   else
     echo "[smoke] no scoped spec at $SPEC — falling back to full Playwright suite."
-    ( cd "$FRONTEND" && pnpm exec playwright test ) || {
-      echo "[smoke] Playwright suite failed — push aborted. Bypass: SKIP_SMOKE=1 git push"
-      exit 1
-    }
+    run_gate_step "Playwright suite" pnpm exec playwright test
   fi
 else
   echo "[smoke] branch has no fix/|enhance/ prefix — full Playwright suite."
-  ( cd "$FRONTEND" && pnpm exec playwright test ) || {
-    echo "[smoke] Playwright suite failed — push aborted. Bypass: SKIP_SMOKE=1 git push"
-    exit 1
-  }
+  run_gate_step "Playwright suite" pnpm exec playwright test
 fi
 
 echo "[smoke] gate passed."
